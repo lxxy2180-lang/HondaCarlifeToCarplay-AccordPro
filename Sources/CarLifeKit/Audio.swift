@@ -1,0 +1,255 @@
+import Foundation
+
+enum CarLifeAudioRoute: String, CaseIterable { case bluetooth, usbPCM
+    var title: String { self == .bluetooth ? "原厂蓝牙" : "USB PCM" }
+}
+
+/// Build-142 opens exactly one wired music lane: channel 3, 48 kHz, two channels,
+/// signed 16-bit little-endian, 4096-byte chunks (1024 frames / ~21.3 ms).
+/// Navigation prompts and voice are mixed into the same PCM stream by the phone.
+enum CarLifeAudioLane: Int, CaseIterable {
+    case music = 3
+    var rate: Int { 48_000 }
+    var channels: Int { 2 }
+    var initID: Int { rawValue << 16 | 1 }
+    var dataID: Int { rawValue << 16 | 6 }
+    var stopID: Int { rawValue << 16 | 2 }
+    var packetBytes: Int { 4096 }
+    var frameBytes: Int { 4 }
+    var packetFrames: Int { packetBytes / frameBytes }
+    static func classify(type: Int, audioType: String) -> Self { .music }
+    var initialization: Data {
+        CarLifeProtoWriter().number(1, Int64(rate)).number(2, Int64(channels))
+            .number(3, 16).build()
+    }
+}
+
+struct CarLifeMediaMetadata: Equatable {
+    var source = "", title = "", artist = "", album = "", identifier = ""
+    /// CarLife's field 6 is seconds; the iAP2 source is milliseconds.
+    var durationMS: UInt32 = 0
+    func encoded() -> Data {
+        CarLifeProtoWriter().text(1, String(source.prefix(128))).text(2, String(title.prefix(512)))
+            .text(3, String(artist.prefix(256))).text(4, String(album.prefix(256))).data(5, Data())
+            .number(6, Int64(durationMS / 1000)).number(7, 0)
+            .text(8, String(identifier.prefix(128))).number(9, 0).build()
+    }
+}
+
+/// The head unit draws CarLife's `title` at a fixed width and does not marquee it. 汽水音乐
+/// publishes the current lyric line as the Now Playing title, so sliding that title through
+/// a fixed-width window produces the same visible scroll as the Bluetooth media card without
+/// inventing lyric text or scraping a lyric service.
+struct CarLifeLyricMarquee: Equatable {
+    static let defaultWidth = 10
+    static let defaultInterval: TimeInterval = 0.35
+
+    private let characters: [Character]
+    let width: Int
+    private(set) var start = 0
+
+    init(_ text: String, width: Int = defaultWidth) {
+        let cleaned = text
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        characters = Array(cleaned)
+        self.width = max(1, width)
+    }
+
+    var maxStart: Int { max(0, characters.count - width) }
+
+    var current: String {
+        guard !characters.isEmpty else { return "" }
+        let end = min(characters.count, start + width)
+        return String(characters[start..<end])
+    }
+
+    mutating func advance() {
+        start = start < maxStart ? start + 1 : 0
+    }
+}
+
+/// Time-aligned mixer for the single wired PCM lane. Inputs are Int16 little-endian,
+/// 48 kHz, stereo and interleaved. Complete 4096-byte packets are emitted in order;
+/// the accumulator never grows without bound if a stream stalls.
+struct CarLifePCMAccumulator {
+    static let sampleRate = 48_000
+    static let channels = 2
+    static let packetFrames = 1024
+    private(set) var baseFrame: Int64 = 0
+    private var samples: [Int32] = []
+    private var musicFIFO: [Int16] = []
+    private var promptFIFO: [Int16] = []
+    private var continuousFrame: Int64 = 0
+
+    mutating func reset() {
+        baseFrame = 0
+        samples.removeAll(keepingCapacity: true)
+        musicFIFO.removeAll(keepingCapacity: true)
+        promptFIFO.removeAll(keepingCapacity: true)
+        continuousFrame = 0
+    }
+
+    /// Gapless continuous dual-queue mixer for live CarPlay RTP streams.
+    /// Appends music and navigation/Siri prompts directly in sample order without wall-clock
+    /// integer rounding gaps, eliminating zero-filled micro-dropouts and overlap clicks.
+    mutating func appendContinuous(_ data: Data, isPrompt: Bool) {
+        let sampleCount = (data.count / 4) * 2
+        guard sampleCount > 0 else { return }
+        let maxBufferedSamples = Self.sampleRate * 2 * Self.channels
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            if isPrompt {
+                if promptFIFO.count + sampleCount > maxBufferedSamples {
+                    let drop = (promptFIFO.count + sampleCount - maxBufferedSamples) / 2 * 2
+                    if drop > 0, drop <= promptFIFO.count { promptFIFO.removeFirst(drop) }
+                }
+                promptFIFO.reserveCapacity(promptFIFO.count + sampleCount)
+                for i in 0..<sampleCount {
+                    let p = i * 2
+                    let v = Int32(Int16(bitPattern: UInt16(bytes[p]) | (UInt16(bytes[p + 1]) << 8)))
+                    let boosted = Int16(max(-28_000, min(28_000, (v * 3) / 2)))
+                    promptFIFO.append(boosted)
+                }
+            } else {
+                if musicFIFO.count + sampleCount > maxBufferedSamples {
+                    let drop = (musicFIFO.count + sampleCount - maxBufferedSamples) / 2 * 2
+                    if drop > 0, drop <= musicFIFO.count {
+                        musicFIFO.removeFirst(drop)
+                        continuousFrame += Int64(drop / 2)
+                    }
+                }
+                musicFIFO.reserveCapacity(musicFIFO.count + sampleCount)
+                for i in 0..<sampleCount {
+                    let p = i * 2
+                    let v = Int16(bitPattern: UInt16(bytes[p]) | (UInt16(bytes[p + 1]) << 8))
+                    musicFIFO.append(v)
+                }
+            }
+        }
+    }
+
+    /// Emits complete 4096-byte (1024 stereo frame) gapless packets, ducking music while prompts play.
+    mutating func drainContinuous() -> [(Data, Int64)] {
+        var out: [(Data, Int64)] = []
+        let packetSamples = Self.packetFrames * Self.channels
+        while musicFIFO.count >= packetSamples || (musicFIFO.isEmpty && promptFIFO.count >= packetSamples) {
+            var data = Data(capacity: packetSamples * 2)
+            let hasMusic = musicFIFO.count >= packetSamples
+            let promptAvail = min(promptFIFO.count, packetSamples)
+            let duckMusic = promptAvail > 0
+            for i in 0..<packetSamples {
+                let m: Int32 = hasMusic ? (duckMusic ? (Int32(musicFIFO[i]) * 65) / 100 : Int32(musicFIFO[i])) : 0
+                let p: Int32 = i < promptAvail ? Int32(promptFIFO[i]) : 0
+                let mixed = Int16(max(-32_768, min(32_767, m + p)))
+                let bits = UInt16(bitPattern: mixed)
+                data.append(UInt8(bits & 0xff))
+                data.append(UInt8(bits >> 8))
+            }
+            if hasMusic { musicFIFO.removeFirst(packetSamples) }
+            if promptAvail > 0 { promptFIFO.removeFirst(promptAvail) }
+            out.append((data, continuousFrame))
+            continuousFrame += Int64(Self.packetFrames)
+        }
+        return out
+    }
+
+    /// Flushes any trailing samples from the continuous queues padded to a full 4096-byte block.
+    mutating func finishContinuous() -> [(Data, Int64)] {
+        var out = drainContinuous()
+        let packetSamples = Self.packetFrames * Self.channels
+        guard !musicFIFO.isEmpty || !promptFIFO.isEmpty else { return out }
+        var data = Data(capacity: packetSamples * 2)
+        let duckMusic = !promptFIFO.isEmpty
+        for i in 0..<packetSamples {
+            let m: Int32 = i < musicFIFO.count ? (duckMusic ? (Int32(musicFIFO[i]) * 65) / 100 : Int32(musicFIFO[i])) : 0
+            let p: Int32 = i < promptFIFO.count ? Int32(promptFIFO[i]) : 0
+            let mixed = Int16(max(-32_768, min(32_767, m + p)))
+            let bits = UInt16(bitPattern: mixed)
+            data.append(UInt8(bits & 0xff))
+            data.append(UInt8(bits >> 8))
+        }
+        musicFIFO.removeAll(keepingCapacity: true)
+        promptFIFO.removeAll(keepingCapacity: true)
+        out.append((data, continuousFrame))
+        continuousFrame += Int64(Self.packetFrames)
+        return out
+    }
+
+    /// Adds `data` at `frame` (48 kHz frames since the first buffer). A negative or
+    /// already-drained position is dropped rather than replayed out of order.
+    mutating func add(_ data: Data, atFrame frame: Int64, boost: Bool = false) {
+        let frames = data.count / 4
+        guard frames > 0 else { return }
+        if samples.isEmpty { baseFrame = frame }
+        var start = frame - baseFrame
+        if start > Int64(Self.sampleRate * 2) {
+            samples.removeAll(keepingCapacity: true)
+            baseFrame = frame
+            start = 0
+        }
+        guard start + Int64(frames) > 0 else { return }
+        if start < 0 { return }
+        let needed = Int(start + Int64(frames)) * 2
+        if samples.count < needed { samples.append(contentsOf: repeatElement(0, count: needed - samples.count)) }
+        // Two seconds is already far beyond the output queue's 32 KiB audio budget.
+        if samples.count > Self.sampleRate * 2 * Self.channels {
+            let dropFrames = samples.count / 2 - Self.sampleRate * Self.channels
+            samples.removeFirst(dropFrames * 2)
+            baseFrame += Int64(dropFrames)
+        }
+        let offset = Int(start) * 2
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for index in 0..<frames {
+                for channel in 0..<Self.channels {
+                    let p = index * 4 + channel * 2
+                    let value = Int32(Int16(bitPattern: UInt16(bytes[p]) | UInt16(bytes[p + 1]) << 8))
+                    let scaled = boost ? max(-26_000, min(26_000, value * 2)) : value
+                    let at = offset + index * 2 + channel
+                    samples[at] = max(-32_768, min(32_767, samples[at] + scaled))
+                }
+            }
+        }
+    }
+
+    /// Emits every complete packet and reports the 48 kHz start frame of each one.
+    mutating func drain() -> [(Data, Int64)] {
+        var out: [(Data, Int64)] = []
+        let packetSamples = Self.packetFrames * Self.channels
+        while samples.count >= packetSamples {
+            var data = Data(capacity: packetSamples * 2)
+            for index in 0..<packetSamples {
+                let value = Int16(max(-32_768, min(32_767, samples[index])))
+                let bits = UInt16(bitPattern: value)
+                data.append(UInt8(bits & 0xff))
+                data.append(UInt8(bits >> 8))
+            }
+            out.append((data, baseFrame))
+            samples.removeFirst(packetSamples)
+            baseFrame += Int64(Self.packetFrames)
+        }
+        return out
+    }
+
+    /// Pads the final partial packet with silence so the head unit never receives a
+    /// short PCM block, matching build-142's finish path.
+    mutating func finish() -> (Data, Int64)? {
+        let packetSamples = Self.packetFrames * Self.channels
+        guard !samples.isEmpty else { return nil }
+        let start = baseFrame
+        if samples.count < packetSamples {
+            samples.append(contentsOf: repeatElement(0, count: packetSamples - samples.count))
+        }
+        var data = Data(capacity: packetSamples * 2)
+        for index in 0..<packetSamples {
+            let value = Int16(max(-32_768, min(32_767, samples[index])))
+            let bits = UInt16(bitPattern: value)
+            data.append(UInt8(bits & 0xff))
+            data.append(UInt8(bits >> 8))
+        }
+        samples.removeAll(keepingCapacity: true)
+        baseFrame += Int64(Self.packetFrames)
+        return (data, start)
+    }
+}

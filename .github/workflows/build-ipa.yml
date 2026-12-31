@@ -1,0 +1,65 @@
+name: Build AccordPro IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16+
+        run: |
+          if [ -d "/Applications/Xcode_16.2.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
+          elif [ -d "/Applications/Xcode_16.1.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.1.app/Contents/Developer
+          elif [ -d "/Applications/Xcode_16.0.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer
+          fi
+          xcodebuild -version
+          swift --version
+          python3 --version
+
+      - name: Run protocol & audio regression tests
+        run: |
+          chmod +x scripts/*.sh
+          ./scripts/run_tests.sh
+
+      - name: Package unsigned IPA
+        run: |
+          chmod +x scripts/*.sh
+          ./scripts/package_ipa.sh
+          ls -lh build/*.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HondaCarlifeToCarplay-AccordPro-IPA
+          path: build/*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release (latest build)
+        uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        with:
+          tag_name: v1.0.0-accord-pro
+          name: "HondaCarlifeToCarplay 1.0.0 (十代半雅阁 1920x720@60fps 专属优化版)"
+          body: |
+            针对十代半本田雅阁 (Honda CONNECT 3.0 / 10.25寸宽屏) 二次开发优化版：
+            1. 原生点对点支持 `1920 × 720` (及 `1600 × 600` 大图标同比例宽屏)，彻底消除 16:9 横向拉伸变形；
+            2. 强制优先协商原生 `48 kHz` AAC-LC 音频 + 双轨无裂缝连续环形混音器 + 修复 RTP 时钟反馈与突发音频门限，彻底解决 USB PCM 音乐卡顿断音；
+            3. 解锁 `60 FPS` 高刷模式 + USB ExternalAccessory 8倍单轮批量写出 + 默认关闭高频歌词控制包争抢。
+
+            > 注：此构建产物不含个人本机配件证书文件，下载到本地后需注入本地 `certificate.p7b`、`leaf.cer`、`private.x963` 再使用 Apple ID 自签安装。
+          files: build/*.ipa
+          prerelease: false
